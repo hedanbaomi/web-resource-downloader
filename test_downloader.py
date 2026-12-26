@@ -1,6 +1,10 @@
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier
 from types import SimpleNamespace
-from unittest.mock import Mock, mock_open, patch
+from unittest.mock import Mock, patch
 
 from downloader import download_file, get_filename_from_url
 
@@ -40,10 +44,58 @@ class FilenameTests(unittest.TestCase):
             ('attachment; filename=final.csv', 'final.csv'),
             ('attachment', 'head.csv'),
         ]:
-            with self.subTest(disposition=disposition), patch('builtins.open', mock_open()) as output:
+            with self.subTest(disposition=disposition), TemporaryDirectory() as directory:
                 get.return_value = Mock(headers={'Content-Disposition': disposition})
                 get.return_value.iter_content.return_value = [b'test']
-                result = download_file(URL, '', max_retries=1)
+                result = download_file(URL, directory, max_retries=1)
                 self.assertEqual(result['status'], 'completed')
                 self.assertEqual(result['filename'], expected)
-                output.assert_called_once_with(expected, 'wb')
+                self.assertEqual((Path(directory) / expected).read_bytes(), b'test')
+
+    @patch('downloader.requests.head', return_value=None)
+    @patch('downloader.requests.get')
+    def test_concurrent_same_name(self, get, head):
+        workers = 6
+        started = Barrier(workers)
+
+        def response(url, **kwargs):
+            stream = Mock(headers={'Content-Disposition': 'attachment; filename=report.csv'})
+
+            def chunks(chunk_size):
+                started.wait(timeout=5)
+                yield url.encode()
+
+            stream.iter_content = chunks
+            return stream
+
+        get.side_effect = response
+        with TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=workers) as pool:
+            original = Path(directory) / 'report.csv'
+            original.write_bytes(b'original')
+            urls = [f'{URL}/{i}' for i in range(workers)]
+            futures = [pool.submit(download_file, url, directory, max_retries=1) for url in urls]
+            results = [future.result() for future in futures]
+            self.assertEqual(original.read_bytes(), b'original')
+            self.assertEqual({r['filename'] for r in results}, {f'report_{i}.csv' for i in range(1, workers + 1)})
+            for url, result in zip(urls, results):
+                self.assertEqual(result['status'], 'completed')
+                path = Path(result['filepath'])
+                self.assertEqual(path, Path(directory) / result['filename'])
+                self.assertEqual(path.read_bytes(), url.encode())
+
+    @patch('downloader.requests.head', return_value=None)
+    @patch('downloader.requests.get')
+    def test_retry_removes_only_own_partial_file(self, get, head):
+        def broken_stream():
+            yield b'partial'
+            raise OSError('interrupted')
+
+        get.return_value.headers = {}
+        get.return_value.iter_content.side_effect = [broken_stream(), [b'complete']]
+        with TemporaryDirectory() as directory:
+            original = Path(directory) / 'export'
+            original.write_bytes(b'original')
+            result = download_file(URL, directory, max_retries=2)
+            self.assertEqual(result['filename'], 'export_1')
+            self.assertEqual(original.read_bytes(), b'original')
+            self.assertEqual((Path(directory) / 'export_1').read_bytes(), b'complete')

@@ -56,14 +56,16 @@ def get_filename_from_url(url, response=None, *, fallback_response=None):
     return filename
 
 
-def _unique_filepath(directory, filename):
+def _open_unique_file(directory, filename):
     base, ext = os.path.splitext(filename)
     counter = 1
     filepath = os.path.join(directory, filename)
-    while os.path.exists(filepath):
-        filepath = os.path.join(directory, f"{base}_{counter}{ext}")
-        counter += 1
-    return filepath
+    while True:
+        try:
+            return filepath, open(filepath, 'xb')
+        except FileExistsError:
+            filepath = os.path.join(directory, f"{base}_{counter}{ext}")
+            counter += 1
 
 
 def download_file(url, save_dir, max_retries=3, custom_headers=None):
@@ -75,19 +77,29 @@ def download_file(url, save_dir, max_retries=3, custom_headers=None):
             resp.raise_for_status()
 
             filename = get_filename_from_url(url, resp, fallback_response=head_resp)
-            filepath = _unique_filepath(save_dir, filename)
-
+            filepath, output = _open_unique_file(save_dir, filename)
             downloaded = 0
-            with open(filepath, 'wb') as f:
-                for chunk in resp.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-                        downloaded += len(chunk)
+            created = None
+            try:
+                with output:
+                    created = os.fstat(output.fileno())
+                    for chunk in resp.iter_content(chunk_size=8192):
+                        if chunk:
+                            output.write(chunk)
+                            downloaded += len(chunk)
+            except Exception:
+                # The path may have been replaced while the response was streaming.
+                try:
+                    if created is not None and os.path.samestat(created, os.lstat(filepath)):
+                        os.unlink(filepath)
+                except FileNotFoundError:
+                    pass
+                raise
 
             return {
                 'status': 'completed',
                 'url': url,
-                'filename': filename,
+                'filename': os.path.basename(filepath),
                 'filepath': filepath,
                 'size': downloaded,
             }
