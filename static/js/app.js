@@ -1,4 +1,5 @@
 let allResources = [];
+const selectedIndices = new Set();
 let currentCategory = 'all';
 let currentTaskId = null;
 let eventSource = null;
@@ -194,6 +195,7 @@ function analyzeUrl() {
         }
 
         allResources = data.resources || [];
+        selectedIndices.clear();
         const resultSection = document.getElementById('resultSection');
         resultSection.style.display = 'block';
 
@@ -201,7 +203,7 @@ function analyzeUrl() {
         document.getElementById('pageUrl').textContent = data.final_url || url;
 
         updateCategoryCounts();
-        renderResources();
+        filterByCategory('all', document.querySelector('.tab[data-category="all"]'));
         showToast(`发现 ${allResources.length} 个资源`, 'success');
     })
     .catch(err => {
@@ -242,25 +244,15 @@ function renderResources() {
     const emptyState = document.getElementById('emptyState');
     const resourceList = document.querySelector('.resource-list');
 
-    const filtered = currentCategory === 'all'
-        ? allResources
-        : allResources.filter(r => r.category === currentCategory);
-
-    if (filtered.length === 0) {
-        resourceList.style.display = 'none';
-        emptyState.style.display = 'block';
-        return;
-    }
-
-    resourceList.style.display = 'block';
-    emptyState.style.display = 'none';
-
-    tbody.innerHTML = filtered.map((r, idx) => {
+    tbody.innerHTML = allResources.map((r, idx) => {
+        if (currentCategory !== 'all' && r.category !== currentCategory) return '';
         const hasHeaders = r.headers ? '<span class="special-badge" title="需要特殊请求头下载">🔐</span>' : '';
         const dashNote = r.name.includes('视频流') ? '<span class="dash-note" title="DASH视频流仅含画面无声音，需配合音频流使用ffmpeg合并">⚠</span>' : '';
         return `
         <tr>
-            <td><input type="checkbox" class="resource-checkbox" data-index="${allResources.indexOf(r)}" onchange="updateSelectedCount()"></td>
+            <td><input type="checkbox" class="resource-checkbox" data-index="${idx}"
+                aria-label="选择第 ${idx + 1} 项" ${selectedIndices.has(idx) ? 'checked' : ''}
+                onchange="setRowSelected(this); updateSelectedCount()"></td>
             <td class="resource-name">${hasHeaders}${dashNote}${escapeHtml(r.name)}</td>
             <td><span class="category-badge ${r.category}">${CATEGORY_LABELS[r.category] || r.category}</span></td>
             <td><span class="extension-tag">${escapeHtml(r.extension || '—')}</span></td>
@@ -269,43 +261,66 @@ function renderResources() {
         `;
     }).join('');
 
+    const empty = tbody.rows.length === 0;
+    resourceList.style.display = empty ? 'none' : 'block';
+    emptyState.style.display = empty ? 'block' : 'none';
     updateSelectedCount();
+}
+
+function setRowSelected(cb) {
+    const index = Number(cb.dataset.index);
+    if (cb.checked) selectedIndices.add(index);
+    else selectedIndices.delete(index);
 }
 
 function toggleSelectAll() {
     const checked = document.getElementById('selectAll').checked;
     document.querySelectorAll('.resource-checkbox').forEach(cb => {
         cb.checked = checked;
+        setRowSelected(cb);
+    });
+    updateSelectedCount();
+}
+
+function clearSelection() {
+    selectedIndices.clear();
+    document.querySelectorAll('.resource-checkbox').forEach(cb => {
+        cb.checked = false;
     });
     updateSelectedCount();
 }
 
 function updateSelectedCount() {
-    const checkboxes = document.querySelectorAll('.resource-checkbox:checked');
-    const count = checkboxes.length;
-    document.getElementById('selectedCount').textContent = `已选 ${count} 项`;
-    document.getElementById('downloadBtn').disabled = count === 0;
+    const count = selectedIndices.size;
+    const visible = document.querySelectorAll('.resource-checkbox').length;
+    const checked = document.querySelectorAll('.resource-checkbox:checked').length;
+    const hidden = count - checked;
+    document.getElementById('selectedCount').textContent =
+        `共选 ${count} 项` + (hidden ? `（其他分类 ${hidden} 项）` : '');
+    document.getElementById('clearSelection').disabled = count === 0;
+    const download = document.getElementById('downloadBtn');
+    download.disabled = count === 0 || download.ariaBusy === 'true';
 
-    const allCheckboxes = document.querySelectorAll('.resource-checkbox');
-    document.getElementById('selectAll').checked = allCheckboxes.length > 0 && count === allCheckboxes.length;
+    const selectAll = document.getElementById('selectAll');
+    selectAll.disabled = visible === 0;
+    selectAll.checked = visible > 0 && checked === visible;
+    selectAll.indeterminate = checked > 0 && checked < visible;
 }
 
 function getSelectedResources() {
-    const selected = [];
-    document.querySelectorAll('.resource-checkbox:checked').forEach(cb => {
-        const idx = parseInt(cb.dataset.index);
-        if (allResources[idx]) {
-            const res = {
-                url: allResources[idx].url,
-                name: allResources[idx].name,
-            };
-            if (allResources[idx].headers) {
-                res.headers = allResources[idx].headers;
-            }
-            selected.push(res);
-        }
-    });
-    return selected;
+    return allResources.filter((_, index) => selectedIndices.has(index)).map(({ url, name, headers }) =>
+        headers ? { url, name, headers } : { url, name }
+    );
+}
+
+function setDownloadBusy(busy) {
+    document.getElementById('downloadBtn').ariaBusy = String(busy);
+    if (!busy && currentTaskId) {
+        const reconnect = document.getElementById('reconnectBtn');
+        reconnect.disabled = false;
+        reconnect.textContent = '重新连接进度';
+    }
+    updateSelectedCount();
 }
 
 function startDownload() {
@@ -315,7 +330,13 @@ function startDownload() {
         return;
     }
 
-    document.getElementById('downloadBtn').disabled = true;
+    if (currentTaskId) {
+        if (!confirm('原任务状态未知，新建任务可能导致重复下载。仍要开始新任务吗？')) return;
+        eventSource?.close();
+        eventSource = null;
+        document.getElementById('reconnectBtn').disabled = true;
+    }
+    setDownloadBusy(true);
 
     fetch('/api/download', {
         method: 'POST',
@@ -326,43 +347,52 @@ function startDownload() {
     .then(data => {
         if (data.error) {
             showToast(data.error, 'error');
-            document.getElementById('downloadBtn').disabled = false;
+            setDownloadBusy(false);
             return;
         }
-        currentTaskId = data.task_id;
         showProgressSection(selected.length);
         listenProgress(data.task_id);
     })
     .catch(err => {
         showToast('下载请求失败: ' + err.message, 'error');
-        document.getElementById('downloadBtn').disabled = false;
+        setDownloadBusy(false);
     });
 }
 
 function showProgressSection(total) {
     const section = document.getElementById('progressSection');
     section.style.display = 'block';
+    document.getElementById('progressRecovery').hidden = true;
     document.getElementById('progressBar').style.width = '0%';
     document.getElementById('progressText').textContent = `0 / ${total}`;
     document.getElementById('progressPercent').textContent = '0%';
     document.getElementById('successCount').textContent = '0';
     document.getElementById('failedCount').textContent = '0';
     document.getElementById('currentFile').textContent = '';
+    document.getElementById('cancelDownloadBtn').disabled = false;
     document.getElementById('cancelDownloadBtn').style.display = 'inline-block';
     section.scrollIntoView({ behavior: 'smooth' });
 }
 
 function listenProgress(taskId) {
-    if (eventSource) {
-        eventSource.close();
-    }
-
+    currentTaskId = taskId;
+    const recovery = document.getElementById('progressRecovery');
+    const reconnect = document.getElementById('reconnectBtn');
+    if (eventSource) eventSource.close();
+    reconnect.disabled = true;
+    reconnect.textContent = '正在连接进度…';
     eventSource = new EventSource(`/api/download/progress?task_id=${taskId}`);
 
     eventSource.onmessage = function(event) {
+        if (this !== eventSource) return;
         const data = JSON.parse(event.data);
+        if (!recovery.hidden) {
+            recovery.hidden = true;
+            setDownloadBusy(true);
+        }
 
-        if (data.status === 'done') {
+        const cancelled = data.status === 'cancelled';
+        if (cancelled || data.status === 'done') {
             eventSource.close();
             eventSource = null;
             currentTaskId = null;
@@ -377,11 +407,12 @@ function listenProgress(taskId) {
             document.getElementById('progressPercent').textContent = pct + '%';
             document.getElementById('successCount').textContent = completed;
             document.getElementById('failedCount').textContent = failed;
-            document.getElementById('currentFile').textContent = data.message || '下载完成';
+            const message = data.message || (cancelled ? '下载已取消' : '下载完成');
+            document.getElementById('currentFile').textContent = message;
             document.getElementById('cancelDownloadBtn').style.display = 'none';
-            document.getElementById('downloadBtn').disabled = false;
+            setDownloadBusy(false);
 
-            showToast(data.message || '下载完成', failed > 0 ? 'info' : 'success');
+            showToast(message, data.task_error ? 'error' : cancelled || failed > 0 ? 'info' : 'success');
             return;
         }
 
@@ -401,23 +432,34 @@ function listenProgress(taskId) {
     };
 
     eventSource.onerror = function() {
+        if (this !== eventSource) return;
         eventSource.close();
         eventSource = null;
+        document.getElementById('currentFile').textContent = '';
+        recovery.hidden = false;
+        setDownloadBusy(false);
     };
 }
 
-function cancelDownload() {
-    if (!currentTaskId) return;
+async function cancelDownload() {
+    const taskId = currentTaskId;
+    const button = document.getElementById('cancelDownloadBtn');
+    if (!taskId || button.disabled) return;
 
-    fetch('/api/download/cancel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task_id: currentTaskId }),
-    })
-    .then(() => {
-        showToast('正在取消下载...', 'info');
-        document.getElementById('cancelDownloadBtn').disabled = true;
-    });
+    button.disabled = true;
+    try {
+        const response = await fetch('/api/download/cancel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ task_id: taskId }),
+        });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        if (taskId === currentTaskId) showToast('正在取消下载...', 'info');
+    } catch (err) {
+        if (taskId !== currentTaskId) return;
+        button.disabled = false;
+        showToast('取消请求失败: ' + err.message, 'error');
+    }
 }
 
 function escapeHtml(str) {

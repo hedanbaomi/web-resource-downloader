@@ -224,7 +224,21 @@ body {
     margin-left: 2px;
 }
 
+.clear-selection {
+    background: none;
+    border: none;
+    color: #5347ad;
+    cursor: pointer;
+    padding: 8px 0;
+}
+
+.clear-selection:disabled {
+    color: #888;
+    cursor: default;
+}
+
 .toolbar-actions {
+    flex-wrap: wrap;
     display: flex;
     align-items: center;
     gap: 14px;
@@ -506,7 +520,12 @@ body {
     .url-input-group button { width: 100%; }
     .toolbar { flex-direction: column; align-items: flex-start; }
     .category-tabs { gap: 4px; }
+    .toolbar-actions { width: 100%; justify-content: space-between; gap: 8px; }
+    .selected-count { order: -1; width: 100%; }
     .tab { padding: 4px 10px; font-size: 0.8rem; }
     .result-section { padding: 16px; }
+    .download-btn { width: 100%; }
+    .col-name { min-width: 112px; }
+    .category-badge { white-space: nowrap; }
     .col-url { display: none; }
 }
