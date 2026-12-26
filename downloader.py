@@ -13,14 +13,36 @@ _active_tasks = {}
 _task_lock = threading.Lock()
 
 
-def get_filename_from_url(url, response=None):
-    filename = None
-    if response:
-        content_disposition = response.headers.get('Content-Disposition', '')
-        if content_disposition:
-            matches = re.findall(r'filename\*?=["\']?(?:UTF-8\'\')?([^"\';]+)', content_disposition)
-            if matches:
-                filename = unquote(matches[0].strip())
+def _response_filename(response):
+    if not response:
+        return None
+
+    header = response.headers.get('Content-Disposition', '')
+    fallback = None
+    # Consume quoted values of all parameters so embedded semicolons stay literal.
+    for match in re.finditer(r';\s*([^;=\s]+)\s*=\s*("(?:\\.|[^"\\])*"|[^;]*)', header):
+        key, value = match.groups()
+        value = value.strip()
+        if key.lower() == 'filename':
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                value = re.sub(r'\\(.)', r'\1', value[1:-1])
+            fallback = value
+        elif key.lower() == 'filename*':
+            # RFC 6266 prefers a valid RFC 8187 extended value in either order.
+            parts = value.split("'", 2)
+            if len(parts) != 3 or parts[0].lower() != 'utf-8':
+                continue
+            if not re.fullmatch(r"(?:[a-zA-Z0-9!#$&+.^_`|~-]|%[0-9a-fA-F]{2})+", parts[2]):
+                continue
+            try:
+                return unquote(parts[2], errors='strict')
+            except UnicodeDecodeError:
+                continue
+    return fallback
+
+
+def get_filename_from_url(url, response=None, *, fallback_response=None):
+    filename = _response_filename(response) or _response_filename(fallback_response)
 
     if not filename:
         parsed = urlparse(url)
@@ -49,18 +71,11 @@ def download_file(url, save_dir, max_retries=3, custom_headers=None):
     for attempt in range(max_retries):
         try:
             head_resp = requests.head(url, headers=req_headers, timeout=15, allow_redirects=True)
-            content_type = head_resp.headers.get('Content-Type', '')
-            file_size = head_resp.headers.get('Content-Length')
-
-            filename = get_filename_from_url(url, head_resp)
-            filepath = _unique_filepath(save_dir, filename)
-
             resp = requests.get(url, headers=req_headers, timeout=60, allow_redirects=True, stream=True)
             resp.raise_for_status()
 
-            if not filename or filename == f'download_{uuid.uuid4().hex[:8]}':
-                filename = get_filename_from_url(url, resp)
-                filepath = _unique_filepath(save_dir, filename)
+            filename = get_filename_from_url(url, resp, fallback_response=head_resp)
+            filepath = _unique_filepath(save_dir, filename)
 
             downloaded = 0
             with open(filepath, 'wb') as f:
