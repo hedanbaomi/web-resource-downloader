@@ -87,10 +87,7 @@ def download_file(url, save_dir, max_retries=3, custom_headers=None):
             }
 
 
-def batch_download(task_id, resources, save_dir, max_workers=4):
-    os.makedirs(save_dir, exist_ok=True)
-    total = len(resources)
-
+def register_task(task_id, total):
     with _task_lock:
         _active_tasks[task_id] = {
             'total': total,
@@ -102,7 +99,12 @@ def batch_download(task_id, resources, save_dir, max_workers=4):
             'status': 'running',
         }
 
-    task_info = _active_tasks[task_id]
+        return _active_tasks[task_id]
+
+
+def batch_download(task_id, resources, save_dir, max_workers=4):
+    total = len(resources)
+    task_info = get_task_info(task_id) or register_task(task_id, total)
 
     def do_download(resource):
         if task_info['cancelled']:
@@ -114,6 +116,10 @@ def batch_download(task_id, resources, save_dir, max_workers=4):
         return result
 
     try:
+        if task_info['cancelled']:
+            task_info['status'] = 'cancelled'
+            return
+        os.makedirs(save_dir, exist_ok=True)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {}
             for idx, resource in enumerate(resources):
@@ -121,9 +127,10 @@ def batch_download(task_id, resources, save_dir, max_workers=4):
                 futures[future] = idx
 
             for future in as_completed(futures):
-                if task_info['cancelled']:
-                    break
                 result = future.result()
+                # In-flight writes can finish after cancellation. Count their actual outcomes.
+                if result['status'] == 'cancelled':
+                    continue
                 task_info['results'].append(result)
 
                 if result['status'] == 'completed':

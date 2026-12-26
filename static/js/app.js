@@ -391,7 +391,8 @@ function listenProgress(taskId) {
             setDownloadBusy(true);
         }
 
-        if (data.status === 'done') {
+        const cancelled = data.status === 'cancelled';
+        if (cancelled || data.status === 'done') {
             eventSource.close();
             eventSource = null;
             currentTaskId = null;
@@ -406,11 +407,12 @@ function listenProgress(taskId) {
             document.getElementById('progressPercent').textContent = pct + '%';
             document.getElementById('successCount').textContent = completed;
             document.getElementById('failedCount').textContent = failed;
-            document.getElementById('currentFile').textContent = data.message || '下载完成';
+            const message = data.message || (cancelled ? '下载已取消' : '下载完成');
+            document.getElementById('currentFile').textContent = message;
             document.getElementById('cancelDownloadBtn').style.display = 'none';
             setDownloadBusy(false);
 
-            showToast(data.message || '下载完成', failed > 0 ? 'info' : 'success');
+            showToast(message, data.task_error ? 'error' : cancelled || failed > 0 ? 'info' : 'success');
             return;
         }
 
@@ -439,18 +441,25 @@ function listenProgress(taskId) {
     };
 }
 
-function cancelDownload() {
-    if (!currentTaskId) return;
+async function cancelDownload() {
+    const taskId = currentTaskId;
+    const button = document.getElementById('cancelDownloadBtn');
+    if (!taskId || button.disabled) return;
 
-    fetch('/api/download/cancel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task_id: currentTaskId }),
-    })
-    .then(() => {
-        showToast('正在取消下载...', 'info');
-        document.getElementById('cancelDownloadBtn').disabled = true;
-    });
+    button.disabled = true;
+    try {
+        const response = await fetch('/api/download/cancel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ task_id: taskId }),
+        });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        if (taskId === currentTaskId) showToast('正在取消下载...', 'info');
+    } catch (err) {
+        if (taskId !== currentTaskId) return;
+        button.disabled = false;
+        showToast('取消请求失败: ' + err.message, 'error');
+    }
 }
 
 function escapeHtml(str) {

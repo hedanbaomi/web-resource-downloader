@@ -121,7 +121,66 @@ def check_selection(page, screenshot=None):
     expect(download).to_be_disabled()
     assert page.evaluate("getSelectedResources()") == []
     assert page.evaluate("calls") == ["/api/analyze"] * 2
+    boxes.first.check()
+    check_cancel(page, screenshot)
     assert not unexpected, unexpected
+
+
+def check_cancel(page, screenshot):
+    download = page.locator("#downloadBtn")
+    cancel = page.locator("#cancelDownloadBtn")
+    page.evaluate("""() => {
+        window.fetch = async (path, options) => {
+            if (path === '/api/download') return {json: async () => ({task_id: window.nextId})};
+            if (path !== '/api/download/cancel') throw new Error(path);
+            window.cancelledId = JSON.parse(options.body).task_id;
+            return new Promise(resolve => { window.reply = ok => resolve({ok, status: 503}); });
+        };
+    }""")
+    for task in ("original", "reconnect"):
+        page.evaluate("id => { window.nextId = id; }", task)
+        download.click()
+        expect(cancel).to_be_enabled()
+        if task == "reconnect":
+            page.evaluate("reply(true)")
+            expect(cancel).to_be_enabled()
+            page.evaluate("document.getElementById('toastContainer').replaceChildren()")
+            cancel.click()
+            page.evaluate("reply(false)")
+            expect(cancel).to_be_enabled()
+        cancel.press("Enter")
+        assert page.evaluate("cancelledId") == task
+        expect(cancel).to_be_disabled()
+        expect(download).to_be_disabled()
+        if task == "reconnect":
+            page.evaluate("reply(true); window.lost = eventSource; lost.onerror()")
+            page.click("#reconnectBtn")
+            assert page.evaluate("streams.at(-1)") == "/api/download/progress?task_id=reconnect"
+            page.evaluate("lost.onmessage({data: JSON.stringify({status: 'done'})})")
+            assert page.evaluate("currentTaskId") == task
+        page.evaluate("""() => {
+            window.lastStream = eventSource;
+            lastStream.onmessage({data: JSON.stringify({
+                status: 'cancelled', completed_count: 1, failed_count: 1, total: 4,
+                message: '下载已取消，1个文件失败'
+            })});
+            lastStream.onerror();
+        }""")
+        assert page.evaluate("lastStream.closed && eventSource === null && currentTaskId === null")
+        expect(page.locator("#progressRecovery")).to_be_hidden()
+        expect(page.locator("#currentFile")).to_have_text("下载已取消，1个文件失败")
+        expect(page.locator("#progressText")).to_have_text("2 / 4")
+        expect(page.locator("#progressPercent")).to_have_text("50%")
+        expect(page.locator("#successCount")).to_have_text("1")
+        expect(page.locator("#failedCount")).to_have_text("1")
+        expect(cancel).to_be_hidden()
+        expect(download).to_be_enabled()
+        expect(download).to_have_attribute("aria-busy", "false")
+        expect(page.locator(".toast").last).to_have_text("下载已取消，1个文件失败")
+        page.evaluate("document.getElementById('toastContainer').replaceChildren()")
+    if screenshot:
+        page.locator("#progressSection").screenshot(
+            path=screenshot.with_name("cancel-" + screenshot.name), animations="disabled")
 
 
 @unittest.skipUnless(sync_playwright, "Install Playwright and Chrome for offline browser tests")

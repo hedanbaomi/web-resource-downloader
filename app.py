@@ -7,7 +7,7 @@ import threading
 from flask import Flask, render_template, request, jsonify, Response
 from scraper import fetch_page, parse_resources, _normalize_url
 from extractors import run_extractors
-from downloader import batch_download, pop_progress, get_task_info, cancel_task
+from downloader import batch_download, pop_progress, get_task_info, cancel_task, register_task
 
 app = Flask(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -81,6 +81,7 @@ def download():
         save_dir = os.path.join(DOWNLOAD_DIR, save_dir)
 
     task_id = uuid.uuid4().hex
+    register_task(task_id, len(resources))
 
     thread = threading.Thread(
         target=batch_download,
@@ -103,14 +104,20 @@ def download_progress():
                 yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
 
             task_info = get_task_info(task_id)
-            if task_info and task_info['status'] in ('completed', 'error'):
+            if task_info and task_info['status'] in ('completed', 'error', 'cancelled'):
+                cancelled = task_info['status'] == 'cancelled'
+                message = '下载已取消' if cancelled else '下载完成'
+                if task_info['failed']:
+                    message += f"，{task_info['failed']}个文件失败"
                 final_data = {
-                    'status': 'done',
+                    'status': 'cancelled' if cancelled else 'done',
                     'completed_count': task_info['completed'],
                     'failed_count': task_info['failed'],
                     'total': task_info['total'],
-                    'message': '下载完成' if task_info['failed'] == 0 else f"下载完成，{task_info['failed']}个文件失败",
+                    'message': message,
                 }
+                if task_info['status'] == 'error':
+                    final_data.update(task_error=True, message='下载任务失败，请检查保存目录后重试')
                 yield f"data: {json.dumps(final_data, ensure_ascii=False)}\n\n"
                 break
 
